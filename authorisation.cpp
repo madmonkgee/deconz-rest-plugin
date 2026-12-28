@@ -46,6 +46,14 @@ void DeRestPluginPrivate::initAuthentication()
 
     if (!ok)
     {
+        if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1)
+        {
+            gwAdminUserName.clear();
+            gwAdminPasswordHash.clear();
+            DBG_Printf(DBG_INFO, "no admin password configured\n");
+            return;
+        }
+
         // generate default username and password
         gwAdminUserName = "delight";
         gwAdminPasswordHash = "delight";
@@ -77,15 +85,15 @@ bool DeRestPluginPrivate::allowedToCreateApikey(const ApiRequest &req, ApiRespon
         if ((ls.size() > 1) && ls[0] == "Basic")
         {
             std::string pwhash = ls[1].toStdString();
-            std::string enc = CRYPTO_EncryptGatewayPassword(pwhash);
-
-            if (enc == gwAdminPasswordHash)
+            if (CRYPTO_VerifyGatewayPassword(pwhash, gwAdminPasswordHash))
             {
+                if (CRYPTO_GatewayPasswordNeedsRehash(gwAdminPasswordHash))
+                {
+                    gwAdminPasswordHash = CRYPTO_EncryptGatewayPassword(pwhash);
+                    gwConfig["gwpassword"] = QString::fromStdString(gwAdminPasswordHash);
+                    queSaveDb(DB_CONFIG, DB_SHORT_SAVE_DELAY);
+                }
                 return true;
-            }
-            else if (pwhash == gwAdminPasswordHash)
-            {
-                return true; // on Windows plain hash was stored
             }
 
             DBG_Printf(DBG_INFO, "Invalid admin password hash\n");
@@ -113,7 +121,7 @@ bool DeRestPluginPrivate::allowedToCreateApikey(const ApiRequest &req, ApiRespon
             return true;
         }
 
-        DBG_Printf(DBG_INFO, "expected challenge response: %s\n", qPrintable(hmac));
+        DBG_Printf(DBG_INFO, "invalid challenge response\n");
         rsp.list.append(errorToMap(ERR_UNAUTHORIZED_USER, QString("/api/challenge"), QString("invalid challange response")));
         rsp.httpStatus = HttpStatusForbidden;
         return false;
@@ -130,15 +138,17 @@ void DeRestPluginPrivate::authorise(ApiRequest &req, ApiResponse &rsp)
 {
     Q_UNUSED(rsp);
 
-    QHostAddress localHost(QHostAddress::LocalHost);
-    if (req.sock->peerAddress() == localHost)
-    {
-        req.auth = ApiAuthLocal;
-    }
-
     if (req.sock == nullptr) // allow internal requests, as they are issued by triggering rules
     {
         req.auth = ApiAuthInternal;
+    }
+    else
+    {
+        QHostAddress localHost(QHostAddress::LocalHost);
+        if (req.sock->peerAddress() == localHost)
+        {
+            req.auth = ApiAuthLocal;
+        }
     }
 
     QString apikey = req.apikey();
@@ -165,7 +175,7 @@ void DeRestPluginPrivate::authorise(ApiRequest &req, ApiResponse &rsp)
                 if (req.hdr.hasKey(QLatin1String("User-Agent")))
                 {
                     i->useragent = req.hdr.value(QLatin1String("User-Agent"));
-                    DBG_Printf(DBG_HTTP, "set useragent '%s' for apikey '%s'\n", qPrintable(i->useragent), qPrintable(i->apikey));
+                    DBG_Printf(DBG_HTTP, "set useragent '%s'\n", qPrintable(i->useragent));
                 }
             }
 

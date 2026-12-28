@@ -2016,6 +2016,8 @@ public:
 
     // will be set at startup to calculate the uptime
     QElapsedTimer starttimeRef;
+    // Opened by an authenticated export so Phoscon can download the archive.
+    QElapsedTimer backupDownloadWindow;
 
     Q_DECLARE_PUBLIC(DeRestPlugin)
     DeRestPlugin *q_ptr; // public interface
