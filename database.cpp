@@ -6020,7 +6020,7 @@ void DeRestPluginPrivate::getZigbeeConfigDb(QVariantList &out)
 
         out.push_back(map);
 
-        DBG_Printf(DBG_INFO, "ZB rowid %d, conf: %s\n", rowid, conf);
+        DBG_Printf(DBG_INFO, "ZB rowid %d\n", rowid);
     }
 
     rc = sqlite3_finalize(res);

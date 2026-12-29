@@ -843,7 +843,7 @@ int DeRestPluginPrivate::createUser(const ApiRequest &req, ApiResponse &rsp)
             host = host.split(':')[0];
         }
 
-        if (gwAllowLocal && req.sock->peerAddress() == localHost && (host == QLatin1String("127.0.0.1") || host == QLatin1String("localhost")))
+        if (gwAllowLocal && req.sock && req.sock->peerAddress() == localHost && (host == QLatin1String("127.0.0.1") || host == QLatin1String("localhost")))
         {
             // proceed
         }
@@ -977,7 +977,8 @@ void DeRestPluginPrivate::configToMap(const ApiRequest &req, QVariantMap &map)
     std::vector<ApiAuth>::const_iterator end = apiAuths.end();
     for (; i != end; ++i)
     {
-        if (i->state == ApiAuth::StateNormal)
+        if (i->state == ApiAuth::StateNormal &&
+            (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) != 1 || i->apikey == req.apikey()))
         {
             QVariantMap au;
             au["last use date"] = i->lastUseDate.toString("yyyy-MM-ddTHH:mm:ss"); // ISO 8601
@@ -1452,6 +1453,16 @@ int DeRestPluginPrivate::getZigbeeConfig(const ApiRequest &req, ApiResponse &rsp
     Q_UNUSED(req)
 
     getZigbeeConfigDb(rsp.list);
+
+    if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1)
+    {
+        for (QVariant &entry : rsp.list)
+        {
+            QVariantMap cfg = entry.toMap();
+            cfg.remove(QLatin1String("networkKey"));
+            entry = cfg;
+        }
+    }
 
     rsp.httpStatus = HttpStatusOk;
     //rsp.etag = gwConfigEtag;
@@ -2505,6 +2516,7 @@ int DeRestPluginPrivate::exportConfig(const ApiRequest &req, ApiResponse &rsp)
 
     if (BAK_ExportConfiguration(deCONZ::ApsController::instance()))
     {
+        backupDownloadWindow.start();
         rsp.httpStatus = HttpStatusOk;
         QVariantMap rspItem;
         QVariantMap rspItemState;
@@ -2676,6 +2688,39 @@ int DeRestPluginPrivate::changePassword(const ApiRequest &req, ApiResponse &rsp)
         return REQ_READY_SEND;
     }
 
+    if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1 &&
+        gwAdminUserName.isEmpty() && map.contains("username") && map.contains("newhash"))
+    {
+        if (!gwLinkButton)
+        {
+            rsp.httpStatus = HttpStatusForbidden;
+            rsp.list.append(errorToMap(ERR_UNAUTHORIZED_USER, "/config/password", "link button not pressed"));
+            return REQ_READY_SEND;
+        }
+
+        const QString username = map["username"].toString();
+        const QString newhash = map["newhash"].toString();
+        if (username.isEmpty() || newhash.isEmpty())
+        {
+            rsp.httpStatus = HttpStatusBadRequest;
+            rsp.list.append(errorToMap(ERR_INVALID_VALUE, "/config/password", "invalid username or password"));
+            return REQ_READY_SEND;
+        }
+
+        gwAdminUserName = username;
+        gwAdminPasswordHash = CRYPTO_EncryptGatewayPassword(newhash.toStdString());
+        gwConfig["gwusername"] = gwAdminUserName;
+        gwConfig["gwpassword"] = QString::fromStdString(gwAdminPasswordHash);
+        queSaveDb(DB_CONFIG, DB_SHORT_SAVE_DELAY);
+
+        QVariantMap rspItem;
+        QVariantMap rspItemState;
+        rspItemState["/config/password"] = "changed";
+        rspItem["success"] = rspItemState;
+        rsp.list.append(rspItem);
+        return REQ_READY_SEND;
+    }
+
     if (map.contains("username") && map.contains("oldhash") && map.contains("newhash"))
     {
         QString username = map["username"].toString();
@@ -2703,21 +2748,16 @@ int DeRestPluginPrivate::changePassword(const ApiRequest &req, ApiResponse &rsp)
             return REQ_READY_SEND;
         }
 
-        std::string enc = CRYPTO_EncryptGatewayPassword(oldhash.toStdString());
-
-        if (enc != gwAdminPasswordHash)
+        if (!CRYPTO_VerifyGatewayPassword(oldhash.toStdString(), gwAdminPasswordHash))
         {
-            if (oldhash.toStdString() != gwAdminPasswordHash) // on Windows plain hash was stored
-            {
-                rsp.httpStatus = HttpStatusUnauthorized;
-                rsp.list.append(errorToMap(ERR_INVALID_VALUE, "/config/password", QString("invalid value, %1 for parameter, oldhash").arg(oldhash)));
-                return REQ_READY_SEND;
-            }
+            rsp.httpStatus = HttpStatusUnauthorized;
+            rsp.list.append(errorToMap(ERR_INVALID_VALUE, "/config/password", QString("invalid value, %1 for parameter, oldhash").arg(oldhash)));
+            return REQ_READY_SEND;
         }
 
         // username and old hash are okay
         // take the new hash and salt it
-        enc = CRYPTO_EncryptGatewayPassword(newhash.toStdString());
+        const std::string enc = CRYPTO_EncryptGatewayPassword(newhash.toStdString());
         gwAdminPasswordHash = enc;
         queSaveDb(DB_CONFIG, DB_SHORT_SAVE_DELAY);
 
@@ -2746,26 +2786,33 @@ int DeRestPluginPrivate::changePassword(const ApiRequest &req, ApiResponse &rsp)
  */
 int DeRestPluginPrivate::deletePassword(const ApiRequest &req, ApiResponse &rsp)
 {
-    bool ok = true;
-
     // reset only allowed within first 10 minutes after startup
     if (getUptime() > 600)
-    {
-        ok = false;
-    }
-
-    if (!ok)
     {
         rsp.httpStatus = HttpStatusForbidden;
         rsp.list.append(errorToMap(ERR_UNAUTHORIZED_USER, "/" + req.path.join("/"), "unauthorized user"));
         return REQ_READY_SEND;
     }
 
-    // create default password
-    gwConfig.remove("gwusername");
-    gwConfig.remove("gwpassword");
+    if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1)
+    {
+        // Restore the default login that the Phoscon password reset expects.
+        gwAdminUserName = QLatin1String("delight");
+        const QString comb = QLatin1String("delight:delight");
+        const std::string hash = comb.toLocal8Bit().toBase64().toStdString();
+        gwAdminPasswordHash = CRYPTO_EncryptGatewayPassword(hash);
+        gwConfig["gwusername"] = gwAdminUserName;
+        gwConfig["gwpassword"] = QString::fromStdString(gwAdminPasswordHash);
+        queSaveDb(DB_CONFIG, DB_SHORT_SAVE_DELAY);
+    }
+    else
+    {
+        // create default password
+        gwConfig.remove("gwusername");
+        gwConfig.remove("gwpassword");
 
-    initAuthentication();
+        initAuthentication();
+    }
 
     rsp.httpStatus = HttpStatusOk;
     return REQ_READY_SEND;

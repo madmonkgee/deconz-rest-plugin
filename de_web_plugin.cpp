@@ -18,6 +18,7 @@
 #if QT_VERSION_MAJOR < 6
   #include <QTextCodec>
 #endif
+#include <QDate>
 #include <QTime>
 #include <QTimer>
 #include <QTcpSocket>
@@ -15642,6 +15643,10 @@ bool DeRestPlugin::isHttpTarget(const QHttpRequestHeader &hdr)
     {
         return true;
     }
+    else if (hdr.path().endsWith(QLatin1String("deCONZ.tar.gz")))
+    {
+        return true;
+    }
     else if (hdr.pathAt(0) == QLatin1String("description.xml"))
     {
         if (!d->descriptionXml.isEmpty())
@@ -15699,7 +15704,7 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
         content = stream.readAll();
         if (DBG_IsEnabled(DBG_HTTP))
         {
-            DBG_Printf(DBG_HTTP, "Text Data: \t%s\n", qPrintable(content));
+            DBG_Printf(DBG_HTTP, "Text Data: %d bytes\n", content.size());
         }
     }
 
@@ -15727,10 +15732,32 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
      // general response to a OPTIONS HTTP method
     if (req.hdr.httpMethod() == HttpOptions)
     {
-        QLatin1String origin("*");
+        const bool hardening = deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1;
+        QString origin = QLatin1String("*");
         if (hdr.hasKey(QLatin1String("Origin")))
         {
-            origin = hdr.value(QLatin1String("Origin"));
+            if (hardening)
+            {
+                const QUrl originUrl(hdr.value(QLatin1String("Origin")));
+                QString host = hdr.value(QLatin1String("Host"));
+                const int portSep = host.lastIndexOf(QLatin1Char(':'));
+                if (portSep > 0 && !host.contains(QLatin1Char(']')))
+                {
+                    host = host.left(portSep);
+                }
+                if (!originUrl.host().isEmpty() && host.compare(originUrl.host(), Qt::CaseInsensitive) == 0)
+                {
+                    origin = hdr.value(QLatin1String("Origin"));
+                }
+                else
+                {
+                    origin.clear();
+                }
+            }
+            else
+            {
+                origin = hdr.value(QLatin1String("Origin"));
+            }
         }
 
         stream << "HTTP/1.1 200 OK\r\n";
@@ -15740,8 +15767,16 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
         //            established after the preflight request. Needs to be verified.
         stream << "Connection: close\r\n";
         stream << "Access-Control-Max-Age: 0\r\n";
-        stream << "Access-Control-Allow-Origin: " << origin << " \r\n";
-        stream << "Access-Control-Allow-Credentials: true\r\n";
+        if (!hardening)
+        {
+            stream << "Access-Control-Allow-Origin: " << origin << " \r\n";
+            stream << "Access-Control-Allow-Credentials: true\r\n";
+        }
+        else if (!origin.isEmpty())
+        {
+            stream << "Access-Control-Allow-Origin: " << origin << "\r\n";
+            stream << "Access-Control-Allow-Credentials: true\r\n";
+        }
         stream << "Access-Control-Allow-Methods: POST, GET, OPTIONS, PUT, DELETE\r\n";
         stream << "Access-Control-Allow-Headers: Authorization, Access-Control-Allow-Origin, Content-Type\r\n";
         stream << "Access-Control-Expose-Headers: Gateway-Name, Gateway-Uuid\r\n";
@@ -15754,8 +15789,50 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
         return 0;
     }
 
+    else if (hdr.httpMethod() == HttpGet && hdr.path().endsWith(QLatin1String("deCONZ.tar.gz")))
+    {
+        const bool recentExport = d->backupDownloadWindow.isValid() &&
+                                  d->backupDownloadWindow.elapsed() < (5 * 60 * 1000);
+        if (req.auth != ApiAuthFull && !recentExport)
+        {
+            stream << "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.flush();
+            return 0;
+        }
+
+        const QString filename = deCONZ::getStorageLocation(deCONZ::ApplicationsDataLocation) + "/deCONZ.tar.gz";
+        QFile file(filename);
+        if (!file.open(QIODevice::ReadOnly))
+        {
+            stream << "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.flush();
+            return 0;
+        }
+
+        const QByteArray data = file.readAll();
+        const QString now = QDate::currentDate().toString(QLatin1String("yyyy-MM-dd"));
+        stream << "HTTP/1.1 200 OK\r\n";
+        stream << "Content-Type: application/octet-stream\r\n";
+        stream << "Content-Disposition: attachment; filename=\"raspbee_gateway_config_" << now << ".dat\"\r\n";
+        stream << "Content-Length: " << data.size() << "\r\n";
+        stream << "Connection: close\r\n\r\n";
+        stream.flush();
+        sock->write(data);
+        sock->flush();
+        return 0;
+    }
     else if (hdr.httpMethod() == HttpPost && hdr.pathComponentsCount() == 2 && hdr.pathAt(1) == QLatin1String("fileupload"))
     {
+        // Phoscon posts the backup here without an API key. Applying it still
+        // requires the authenticated import call that follows the upload.
+        const size_t maxUpload = 32u * 1024u * 1024u;
+        if (hdr.contentLength() > maxUpload)
+        {
+            stream << "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.flush();
+            return 0;
+        }
+
         const QString filename = deCONZ::getStorageLocation(deCONZ::ApplicationsDataLocation) + "/deCONZ.tar.gz";
 
         QFile file(filename);
@@ -15772,6 +15849,12 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
             while (sock->bytesAvailable())
             {
                 data += sock->readAll();
+                if (static_cast<size_t>(data.size()) > maxUpload)
+                {
+                    rspStatus = HttpStatusBadRequest;
+                    data.clear();
+                    break;
+                }
             }
 
             // multipart header ends with two empty lines
@@ -15800,6 +15883,8 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
             {
                 DBG_Printf(DBG_ERROR, "Failed to detect file upload start boundary\n");
                 rspStatus = HttpStatusBadRequest;
+                file.close();
+                file.remove();
             }
         }
 
@@ -15807,7 +15892,10 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
         stream << "Content-type: text/html\r\n";
         stream << "Content-Length: 0\r\n";
         stream << "Access-Control-Max-Age: 0\r\n";
-        stream << "Access-Control-Allow-Origin: *\r\n";
+        if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) != 1)
+        {
+            stream << "Access-Control-Allow-Origin: *\r\n";
+        }
         stream << "Access-Control-Allow-Methods: POST, GET, OPTIONS, PUT, DELETE\r\n";
         stream << "Access-Control-Allow-Headers: Authorization, Access-Control-Allow-Origin, Content-Type\r\n";
         stream << "\r\n";
@@ -15995,7 +16083,24 @@ int DeRestPlugin::handleHttpRequest(const QHttpRequestHeader &hdr, QTcpSocket *s
     }
 
     stream << "HTTP/1.1 " << rsp.httpStatus << "\r\n";
-    stream << "Access-Control-Allow-Origin: *\r\n";
+    if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) != 1)
+    {
+        stream << "Access-Control-Allow-Origin: *\r\n";
+    }
+    else if (hdr.hasKey(QLatin1String("Origin")))
+    {
+        const QUrl origin(hdr.value(QLatin1String("Origin")));
+        QString host = hdr.value(QLatin1String("Host"));
+        const int portSep = host.lastIndexOf(QLatin1Char(':'));
+        if (portSep > 0 && !host.contains(QLatin1Char(']')))
+        {
+            host = host.left(portSep);
+        }
+        if (!origin.host().isEmpty() && host.compare(origin.host(), Qt::CaseInsensitive) == 0)
+        {
+            stream << "Access-Control-Allow-Origin: " << hdr.value(QLatin1String("Origin")) << "\r\n";
+        }
+    }
     stream << "Content-Type: " << rsp.contentType << "\r\n";
     if (rsp.contentLength)
     { }

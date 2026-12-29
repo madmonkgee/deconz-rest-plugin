@@ -60,7 +60,7 @@ QVariant Json::parse(const QString &json, bool &success)
 	success = true;
 
 	//Return an empty QVariant if the JSON data is either null or empty
-	if(!json.isNull() || !json.isEmpty())
+	if(!json.isEmpty())
 	{
 		QString data = json;
 		//We'll start from index 0
