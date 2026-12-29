@@ -14,6 +14,8 @@
 #include <QStringBuilder>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QUrl>
+#include <QHostAddress>
 #include "de_web_plugin.h"
 #include "de_web_plugin_private.h"
 #include "json.h"
@@ -855,7 +857,29 @@ bool DeRestPluginPrivate::checkActions(QVariantList actionsList, ApiResponse &rs
 
         for (int i = 0; ; i++)
         {
-            if (address.startsWith(QLatin1String("http"))) // webhook http/https
+            if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1)
+            {
+                if (address.startsWith(QLatin1String("http://")) || address.startsWith(QLatin1String("https://")))
+                {
+                    const QUrl url(address);
+                    const QHostAddress host(url.host());
+                    const QString hostName = url.host().toLower();
+                    if (url.host().isEmpty() ||
+                        hostName == QLatin1String("localhost") ||
+                        hostName.endsWith(QLatin1String(".localhost")) ||
+                        host.isLoopback() ||
+                        host.isLinkLocal() ||
+                        host == QHostAddress::Any ||
+                        host == QHostAddress::AnyIPv6 ||
+                        url.host() == QLatin1String("169.254.169.254"))
+                    {
+                        rsp.list.append(errorToMap(ERR_ACTION_ERROR, address, QLatin1String("Rule actions contain errors or an action on a unsupported resource")));
+                        return false;
+                    }
+                    break; // supported
+                }
+            }
+            else if (address.startsWith(QLatin1String("http"))) // webhook http/https
             {
                 break; // supported
             }
@@ -1450,6 +1474,25 @@ void DeRestPluginPrivate::triggerRule(Rule &rule)
 int DeRestPluginPrivate::handleWebHook(const RuleAction &action)
 {
     QNetworkRequest req(QUrl(action.address()));
+    if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1)
+    {
+        const QUrl url(action.address());
+        const QHostAddress host(url.host());
+        const QString hostName = url.host().toLower();
+        if (!(url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https")) ||
+            url.host().isEmpty() ||
+            hostName == QLatin1String("localhost") ||
+            hostName.endsWith(QLatin1String(".localhost")) ||
+            host.isLoopback() ||
+            host.isLinkLocal() ||
+            host == QHostAddress::Any ||
+            host == QHostAddress::AnyIPv6 ||
+            url.host() == QLatin1String("169.254.169.254"))
+        {
+            return REQ_NOT_HANDLED;
+        }
+        req.setUrl(url);
+    }
 
     QBuffer *data = new QBuffer(webhookManager);
     DBG_Assert(data);

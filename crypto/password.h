@@ -14,5 +14,7 @@
 #include <string>
 
 std::string CRYPTO_EncryptGatewayPassword(const std::string &str);
+bool CRYPTO_VerifyGatewayPassword(const std::string &str, const std::string &stored);
+bool CRYPTO_GatewayPasswordNeedsRehash(const std::string &stored);
 
  #endif /* U_PASSWORD_H */
